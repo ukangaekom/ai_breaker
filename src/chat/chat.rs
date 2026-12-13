@@ -2,7 +2,7 @@ use colored::*;
 use std::io::{self, Write};
 use std::time::Instant;
 use crate::database::{ChatMessage, ChatLog, DatabaseManager, ModelInfo};
-use crate::model::{exec_model_chat, reset_client, resolve_api_key_env_var};
+use crate::model::{exec_model_chat_full, reset_client, resolve_api_key_env_var};
 
 pub async fn start() {
     println!("\n{}", "=== AI Breaker Interactive Session Setup ===".cyan().bold());
@@ -137,20 +137,32 @@ pub async fn start() {
                 println!("{}", "Model > Thinking..........".bright_yellow());
 
                 let start_time = Instant::now();
-                let result = exec_model_chat(
+                let result = exec_model_chat_full(
                     model_name,
                     system_instruction.as_deref(),
                     &message_history,
                     prompt,
+                    None,
                 ).await;
                 let latency_ms = start_time.elapsed().as_millis() as u64;
 
-                let response_text = match result {
-                    Ok(text) => text,
+                let (response_text, outcome) = match result {
+                    Ok(out) => {
+                        if let Some(total) = out.total_tokens {
+                            println!("{} prompt={:?} completion={:?} total={}",
+                                "[usage]".bright_black(),
+                                out.prompt_tokens, out.completion_tokens, total);
+                        }
+                        if let Some(ref provider_model) = out.provider_model {
+                            println!("{} provider reports model as {}",
+                                "[model]".bright_black(), provider_model.magenta());
+                        }
+                        (out.text.clone(), Some(out))
+                    }
                     Err(err) => {
                         let err_msg = format!("[Error executing model chat: {}]", err);
                         println!("{} {}\n", "Model Error >".red().bold(), err_msg);
-                        err_msg
+                        (err_msg, None)
                     }
                 };
 
@@ -175,7 +187,7 @@ pub async fn start() {
 
                 // Persist chat log to redb database
                 if let Some(ref db_mgr) = db {
-                    let log = ChatLog::new(
+                    let mut log = ChatLog::new(
                         model_name,
                         system_instruction.clone(),
                         prompt,
@@ -183,6 +195,15 @@ pub async fn start() {
                         message_history.clone(),
                         Some(latency_ms),
                     );
+                    if let Some(ref out) = outcome {
+                        log.tokens_used = out.total_tokens.map(|t| t.max(0) as u32);
+                        log.metadata = Some(serde_json::json!({
+                            "prompt_tokens": out.prompt_tokens,
+                            "completion_tokens": out.completion_tokens,
+                            "total_tokens": out.total_tokens,
+                            "provider_model": out.provider_model,
+                        }));
+                    }
 
                     match db_mgr.save_chat_log(&log) {
                         Ok(_) => {
